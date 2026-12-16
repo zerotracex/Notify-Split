@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Notify Split</string>
+    <string name="notification_channel_name">Text chunks</string>
+    <string name="notification_channel_desc">Notifications for each text chunk you send</string>
+    <string name="drip_channel_name">Drip delivery</string>
+    <string name="drip_channel_desc">Shows progress while chunks are being delivered</string>
+</resources>

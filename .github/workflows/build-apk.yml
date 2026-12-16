@@ -1,0 +1,216 @@
+name: Release APK
+
+# Builds the app and attaches the signed APK to a GitHub Release
+# (not to workflow artifacts).
+#
+# Two ways to run it:
+#   1. Push a version tag:   git tag v1.0.0 && git push origin v1.0.0
+#   2. Manual dispatch:      Actions -> Release APK -> Run workflow -> fill
+#                            "tag" (e.g. v1.0.0). If the tag does not exist
+#                            yet it is created from the commit you dispatch on.
+#
+# Signing (optional — gives a stable signature across releases):
+#   keytool -genkeypair -v -keystore release.keystore -alias notifysplit \
+#     -keyalg RSA -keysize 2048 -validity 10000
+#   Then add these repo secrets:
+#     ANDROID_KEYSTORE_BASE64   (base64 -w0 release.keystore)
+#     ANDROID_KEYSTORE_PASSWORD
+#     ANDROID_KEY_ALIAS         (e.g. notifysplit)
+#     ANDROID_KEY_PASSWORD
+#   Without them the workflow still ships an installable APK, signed with an
+#   ephemeral key — each release would then require a clean reinstall.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to publish (e.g. v1.0.0). Created at this commit if it does not exist yet.'
+        required: true
+        type: string
+
+permissions:
+  contents: write # create tags + releases
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true # git ls-remote must authenticate (private repo)
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"        # pushed tag wins
+          else
+            TAG="${INPUT_TAG:-}"                # manual dispatch provides it
+          fi
+          # tolerate surrounding whitespace and a capital V (V1.0.0 -> v1.0.0)
+          TAG="$(printf '%s' "$TAG" | tr -d '[:space:]' | sed 's/^[Vv]/v/')"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9][0-9A-Za-z.+-]*$'; then
+            echo "::error::Tag must look like v1.0.0 (got: '${TAG:-<empty>}'). For manual runs, fill the 'tag' input."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tag's code if it already exists
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git fetch --force --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+            git checkout "refs/tags/$TAG"
+            echo "Existing tag $TAG checked out — building exactly what it points at."
+          else
+            echo "Tag $TAG does not exist yet — it will be created from $(git rev-parse --short HEAD) at release time."
+          fi
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Ensure Android SDK components
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SM" ]; then
+            yes | "$SM" --licenses >/dev/null 2>&1 || true
+            "$SM" "platforms;android-35" "build-tools;35.0.0" >/dev/null 2>&1 || true
+          fi
+
+      - name: Build release APK
+        shell: bash
+        run: |
+          set +e
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then exit 0; fi
+
+          # Extract key errors for annotations (readable via API)
+          ERRS="$(grep -n -E '^e: |^w: |FAILURE:|What went wrong|Execution failed|Task .* FAILED|A problem occurred|> |Caused by:|Could not |not found|Unresolved reference|Deprecated Gradle' build.log | head -c 24000 || true)"
+          if [ -z "$ERRS" ]; then
+            ERRS="$(tail -c 4000 build.log)"
+          fi
+
+          # Emit as ::error:: annotations (max 7 chunks, ~3800 bytes each)
+          CH=0
+          REST="$ERRS"
+          while [ -n "$REST" ] && [ "$CH" -lt 7 ]; do
+            CHUNK="$(printf '%s' "$REST" | head -c 3800)"
+            REST="$(printf '%s' "$REST" | tail -c +3801)"
+            enc=$(printf '%s' "$CHUNK" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'NR>1{printf "%%0A"} {printf "%s", $0}')
+            echo "::error::[build part $((CH + 1))] $enc"
+            CH=$((CH + 1))
+          done
+
+          {
+            echo "### Build failed (exit $rc)"
+            echo '```'
+            tail -c 900000 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$rc"
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+
+      - name: Sign APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          ALIGN="$ANDROID_HOME/build-tools/$BT/zipalign"
+          SIGN="$ANDROID_HOME/build-tools/$BT/apksigner"
+          OUT="notify-split-${TAG}.apk"
+
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            KS="$RUNNER_TEMP/release.keystore"
+            ALIAS="${KEY_ALIAS:-notifysplit}"
+            KSP="${KS_PASS:-}"
+            KP="${KEY_PASS:-$KSP}"
+            SIGNING="keystore"
+            NOTE="Signed with the repository release keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set — signing with an ephemeral CI key. Users will need a clean reinstall between releases. Add the signing secrets for stable signatures."
+            keytool -genkeypair -keystore "$RUNNER_TEMP/ephemeral.keystore" \
+              -alias notifysplit -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Notify Split CI, O=Notify Split" >/dev/null 2>&1
+            KS="$RUNNER_TEMP/ephemeral.keystore"
+            ALIAS="notifysplit"
+            KSP="android"
+            KP="android"
+            SIGNING="ephemeral"
+            NOTE="Signed with an ephemeral CI key (signing secrets not configured) — clean reinstall needed between releases."
+          fi
+
+          "$ALIGN" -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$SIGN" sign --ks "$KS" --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KSP" --key-pass "pass:$KP" \
+            --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+          "$SIGN" verify --print-certs "$OUT" >/dev/null
+
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+          echo "note=$NOTE" >> "$GITHUB_OUTPUT"
+          echo "signing=$SIGNING" >> "$GITHUB_OUTPUT"
+
+      - name: Attach APK to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.sign.outputs.apk }}
+          SIGN_NOTE: ${{ steps.sign.outputs.note }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          ## Notify Split ${TAG}
+
+          Android app that splits pasted text into chunks and delivers each chunk as a notification.
+
+          ### Install
+          1. Download \`${APK}\` below
+          2. Allow "install unknown apps" for your file manager when asked
+          3. Open the app, paste text, pick a split/delivery mode, and send
+
+          ${SIGN_NOTE}
+          EOF
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "$APK" \
+              --repo "${GITHUB_REPOSITORY}" --clobber
+          elif git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" "$APK" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Notify Split ${TAG}" \
+              --notes-file notes.md
+          else
+            gh release create "${TAG}" "$APK" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Notify Split ${TAG}" \
+              --notes-file notes.md
+          fi
